@@ -1,0 +1,967 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>維港煙花</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: #02040a;
+      overflow: hidden;
+      font-family: "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: crosshair;
+    }
+
+    /* 頂部半透明操作提示 */
+    /* 右下角半透明操作提示 */
+    #hint {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      color: #FFFFFF;
+      background: rgba(6, 12, 26, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      padding: 8px 20px;
+      border-radius: 999px;
+      font-size: 14px;
+      letter-spacing: 0.08em;
+      pointer-events: none;
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+      transition: opacity 1.2s ease, transform 1.2s ease;
+      white-space: nowrap;
+      z-index: 10;
+    }
+
+    #hint.subtle {
+      opacity: 0.45;
+      transform: translateY(-2px);
+    }
+
+    #hint.subtle {
+      opacity: 0.4;
+      transform: translateY(2px);
+    }
+
+    @media (max-width: 640px) {
+      #hint {
+        bottom: 14px;
+        right: 14px;
+        font-size: 12px;
+        padding: 7px 14px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <div id="hint">點擊夜空發放煙花並開啟音效</div>
+  <div id="sound-status">音效：點擊畫面開啟</div>
+  <canvas id="c"></canvas>
+
+  <script>
+    /**
+     * 維港煙花 (Victoria Harbour Fireworks)
+     * - 包含香港島代表性建築群：IFC、中銀大廈、中環廣場、會展中心
+     * - 包含海面波光倒影、動態煙花倒影及天星小輪燈光
+     * - 支援點擊指定位置發放煙花與 Web Audio 爆炸音效
+     */
+
+    const c = document.getElementById("c");
+    const ctx = c.getContext("2d");
+    const hintEl = document.getElementById("hint");
+    const soundStatusEl = document.getElementById("sound-status");
+
+    // 全域狀態
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    let horizonY = height * 0.75; // 維港海岸線位於畫面 75% 高度
+
+    let fireworks = [];
+    let particles = [];
+    let stars = [];
+    let buildings = [];
+    let ferries = [];
+    let ripples = [];
+    let activeFlashes = []; // 記錄剛爆開的煙花，用來照亮海面與天空微光
+
+    let audio = null;
+    let audioEnabled = false;
+    let time = 0;
+
+    // 煙花色彩盤（金、紅、青、粉紅、白、紫金）
+    const FIREWORK_COLORS = [
+      "#ffd166", // 金色
+      "#ff4d6d", // 霓虹紅
+      "#4cc9f0", // 冰青色
+      "#ff8fab", // 櫻花粉
+      "#ffffff", // 亮白
+      "#ffe599", // 暖香檳金
+      "#c77dff"  // 幻紫
+    ];
+
+    /**
+     * 偽隨機數生成器（確保調整視窗大小時，建築物窗戶分佈穩定不閃爍）
+     */
+    function mulberry32(seed) {
+      let a = seed;
+      return function () {
+        a |= 0;
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    /**
+     * 初始化 Web Audio API
+     */
+    function startAudio() {
+      try {
+        if (!audio) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          audio = new AudioCtx();
+        }
+        if (audio.state === "suspended") {
+          audio.resume();
+        }
+        if (!audioEnabled) {
+          audioEnabled = true;
+          hintEl.textContent = "點擊夜空任意位置發放煙花";
+          hintEl.classList.add("subtle");
+          soundStatusEl.textContent = "音效：已開啟";
+        }
+      } catch (e) {
+        console.warn("無法啟動音訊：", e);
+      }
+    }
+
+    /**
+     * 播放煙花爆炸音效（噪音爆發 + 低頻重擊）
+     */
+    function boom(intensity = 1) {
+      if (!audio || audio.state !== "running") return;
+
+      try {
+        const t = audio.currentTime;
+
+        // 1. 高頻煙花炸裂噪音
+        const duration = 0.35 + Math.random() * 0.25;
+        const bufferSize = Math.floor(audio.sampleRate * duration);
+        const buffer = audio.createBuffer(1, bufferSize, audio.sampleRate);
+        const data = buffer.getChannelData(0);
+
+        for (let i = 0; i < bufferSize; i++) {
+          const decay = Math.pow(1 - i / bufferSize, 1.8);
+          data[i] = (Math.random() * 2 - 1) * decay;
+        }
+
+        const noise = audio.createBufferSource();
+        noise.buffer = buffer;
+
+        const filter = audio.createBiquadFilter();
+        filter.type = "lowpass";
+        filter.frequency.setValueAtTime(1400 + Math.random() * 600, t);
+        filter.frequency.exponentialRampToValueAtTime(220, t + duration);
+
+        const noiseGain = audio.createGain();
+        noiseGain.gain.setValueAtTime(0.18 * intensity, t);
+        noiseGain.gain.exponentialRampToValueAtTime(0.005, t + duration);
+
+        noise.connect(filter);
+        filter.connect(noiseGain);
+        noiseGain.connect(audio.destination);
+        noise.start(t);
+
+        // 2. 低頻悶響 (Thump)
+        const osc = audio.createOscillator();
+        const oscGain = audio.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(95 + Math.random() * 25, t);
+        osc.frequency.exponentialRampToValueAtTime(28, t + 0.28);
+
+        oscGain.gain.setValueAtTime(0.22 * intensity, t);
+        oscGain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+
+        osc.connect(oscGain);
+        oscGain.connect(audio.destination);
+        osc.start(t);
+        osc.stop(t + 0.32);
+      } catch (e) {
+        // 忽略偶發音訊排程錯誤
+      }
+    }
+
+    /**
+     * 建立背景星空
+     */
+    function buildStars() {
+      stars = [];
+      const rand = mulberry32(2026);
+      const count = Math.floor(Math.min(120, width / 12));
+      for (let i = 0; i < count; i++) {
+        stars.push({
+          x: rand() * width,
+          y: rand() * (horizonY * 0.72),
+          r: 0.6 + rand() * 1.4,
+          alpha: 0.2 + rand() * 0.65,
+          twinkleSpeed: 0.015 + rand() * 0.03,
+          phase: rand() * Math.PI * 2
+        });
+      }
+    }
+
+    /**
+     * 依據目前視窗寬高建立香港島維港天際線
+     */
+    function buildSkyline() {
+      buildings = [];
+      const rand = mulberry32(852);
+      const scaleH = Math.max(0.6, Math.min(1.25, height / 760));
+
+      // 產生一般背景高樓
+      let curX = -10;
+      let idx = 0;
+      while (curX < width + 20) {
+        const bw = (22 + rand() * 34) * (width < 600 ? 0.75 : 1);
+        const bh = (48 + rand() * 125) * scaleH;
+        const winColorType = rand();
+        const winColor = winColorType < 0.52 ? "#ffd98a" : (winColorType < 0.8 ? "#9ce5ff" : "#e8f1ff");
+
+        // 預先產生窗戶網格
+        const windows = [];
+        const cols = Math.max(2, Math.floor((bw - 6) / 6));
+        const rows = Math.max(3, Math.floor((bh - 12) / 8));
+        for (let r = 0; r < rows; r++) {
+          for (let col = 0; col < cols; col++) {
+            if (rand() < 0.42) {
+              windows.push({
+                rx: 4 + col * ((bw - 8) / cols),
+                ry: 8 + r * ((bh - 14) / rows),
+                rw: Math.max(2, ((bw - 8) / cols) * 0.55),
+                rh: 3,
+                alpha: 0.35 + rand() * 0.6
+              });
+            }
+          }
+        }
+
+        // 決定是否有頂樓天線或霓虹橫條
+        const hasRoofLight = rand() < 0.35;
+        const roofLightColor = rand() < 0.5 ? "#ff4d6d" : (rand() < 0.5 ? "#4cc9f0" : "#ffd166");
+
+        buildings.push({
+          type: "generic",
+          x: curX,
+          w: bw,
+          h: bh,
+          fill: idx % 2 === 0 ? "#080d1a" : "#0b1224",
+          winColor,
+          windows,
+          hasRoofLight,
+          roofLightColor,
+          hasBeacon: rand() < 0.25,
+          beaconPhase: rand() * Math.PI * 2
+        });
+
+        curX += bw - (2 + rand() * 6);
+        idx++;
+      }
+
+      // 加入中環核心地標：IFC 二期（國際金融中心二期）
+      const ifcW = Math.max(38, Math.min(62, width * 0.055));
+      const ifcH = 265 * scaleH;
+      buildings.push({
+        type: "ifc",
+        x: width * 0.27 - ifcW / 2,
+        w: ifcW,
+        h: ifcH
+      });
+
+      // 加入地標：中銀大廈 (Bank of China Tower)
+      const bocW = Math.max(36, Math.min(58, width * 0.052));
+      const bocH = 240 * scaleH;
+      buildings.push({
+        type: "boc",
+        x: width * 0.49 - bocW / 2,
+        w: bocW,
+        h: bocH
+      });
+
+      // 加入地標：中環廣場 (Central Plaza)
+      const cpW = Math.max(30, Math.min(48, width * 0.044));
+      const cpH = 225 * scaleH;
+      buildings.push({
+        type: "centralPlaza",
+        x: width * 0.65 - cpW / 2,
+        w: cpW,
+        h: cpH
+      });
+
+      // 加入地標：香港會議展覽中心 (HKCEC) - 位於靠海前景
+      const hkcecW = Math.max(95, Math.min(185, width * 0.16));
+      const hkcecH = 44 * scaleH;
+      buildings.push({
+        type: "hkcec",
+        x: width * 0.77 - hkcecW / 2,
+        w: hkcecW,
+        h: hkcecH
+      });
+    }
+
+    /**
+     * 初始化天星小輪（兩艘緩緩對開的渡輪燈光）
+     */
+    function buildFerries() {
+      ferries = [
+        {
+          x: width * 0.22,
+          y: horizonY + (height - horizonY) * 0.28,
+          speed: 0.28,
+          dir: 1,
+          length: 26,
+          color: "#ffe49e",
+          deckColor: "#ff5c77"
+        },
+        {
+          x: width * 0.78,
+          y: horizonY + (height - horizonY) * 0.52,
+          speed: 0.38,
+          dir: -1,
+          length: 34,
+          color: "#b7f0ff",
+          deckColor: "#ffd166"
+        }
+      ];
+    }
+
+    /**
+     * 初始化海面靜態反光波紋
+     */
+    function buildRipples() {
+      ripples = [];
+      const rand = mulberry32(1997);
+      for (let i = 0; i < 65; i++) {
+        const depth = rand(); // 0 靠近岸邊，1 靠近螢幕下方
+        ripples.push({
+          x: rand() * width,
+          depth,
+          w: 14 + rand() * 55 * (0.5 + depth),
+          speed: 0.15 + rand() * 0.35,
+          phase: rand() * Math.PI * 2,
+          color: rand() < 0.55 ? "255, 215, 130" : (rand() < 0.8 ? "120, 220, 255" : "255, 140, 175")
+        });
+      }
+    }
+
+    /**
+     * 視窗尺寸變更處理
+     */
+    function resize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      c.width = width;
+      c.height = height;
+      horizonY = height * 0.75;
+
+      buildStars();
+      buildSkyline();
+      buildFerries();
+      buildRipples();
+    }
+
+    resize();
+    window.addEventListener("resize", resize);
+
+    /**
+     * 煙花火箭類別
+     */
+    class Firework {
+      constructor(targetX = null, targetY = null) {
+        this.x = targetX !== null ? targetX : width * 0.12 + Math.random() * (width * 0.76);
+        this.y = horizonY - 4; // 從維港海面/中環上空方向升起
+        this.targetY = targetY !== null
+          ? Math.max(height * 0.1, Math.min(horizonY * 0.62, targetY))
+          : height * 0.12 + Math.random() * (horizonY * 0.38);
+
+        // 依目標高度計算合適初速，確保能在理想高度爆開
+        const gravity = 0.095;
+        const dist = Math.max(80, this.y - this.targetY);
+        this.vy = -Math.sqrt(2 * gravity * dist);
+        this.vx = (Math.random() - 0.5) * (targetX !== null ? 0.6 : 1.4);
+        this.gravity = gravity;
+
+        this.color = FIREWORK_COLORS[Math.floor(Math.random() * FIREWORK_COLORS.length)];
+        this.trail = [];
+        this.size = 2.6 + Math.random() * 1;
+      }
+
+      update() {
+        this.trail.push({ x: this.x, y: this.y });
+        if (this.trail.length > 10) {
+          this.trail.shift();
+        }
+
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vy += this.gravity;
+
+        if (this.vy >= 0 || this.y <= this.targetY) {
+          explode(this.x, this.y, this.color);
+          boom(0.85 + Math.random() * 0.3);
+          return false;
+        }
+        return true;
+      }
+
+      draw() {
+        // 繪製上升尾跡
+        if (this.trail.length > 1) {
+          for (let i = 0; i < this.trail.length - 1; i++) {
+            const p = this.trail[i];
+            const ratio = i / this.trail.length;
+            ctx.beginPath();
+            ctx.strokeStyle = this.color;
+            ctx.globalAlpha = ratio * 0.65;
+            ctx.lineWidth = this.size * ratio;
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(this.trail[i + 1].x, this.trail[i + 1].y);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+        }
+
+        // 彈頭發光點
+        ctx.beginPath();
+        ctx.fillStyle = "#fff";
+        ctx.shadowColor = this.color;
+        ctx.shadowBlur = 10;
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+    }
+
+    /**
+     * 煙花火花粒子類別
+     */
+    class Particle {
+      constructor(x, y, color, speed, angle, isSparkle = false) {
+        this.x = x;
+        this.y = y;
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+        this.friction = 0.982;
+        this.gravity = 0.045;
+        this.life = 1;
+        this.decay = 0.011 + Math.random() * 0.012;
+        this.color = color;
+        this.size = isSparkle ? 1.6 : 2 + Math.random() * 1.2;
+        this.isSparkle = isSparkle;
+        this.prevX = x;
+        this.prevY = y;
+      }
+
+      update() {
+        this.prevX = this.x;
+        this.prevY = this.y;
+
+        this.vx *= this.friction;
+        this.vy *= this.friction;
+        this.vy += this.gravity;
+
+        this.x += this.vx;
+        this.y += this.vy;
+        this.life -= this.decay;
+
+        return this.life > 0;
+      }
+
+      draw() {
+        if (this.isSparkle && Math.random() < 0.25) return;
+
+        ctx.globalAlpha = Math.max(0, this.life);
+        ctx.beginPath();
+        ctx.strokeStyle = this.color;
+        ctx.lineWidth = this.size * (0.4 + this.life * 0.6);
+        ctx.lineCap = "round";
+        ctx.moveTo(this.prevX, this.prevY);
+        ctx.lineTo(this.x, this.y);
+        ctx.stroke();
+
+        // 核心亮點
+        ctx.beginPath();
+        ctx.fillStyle = "#ffffff";
+        ctx.arc(this.x, this.y, this.size * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    /**
+     * 煙花爆破（產生放射火花 + 海面動態反光紀錄）
+     */
+    function explode(x, y, color) {
+      const count = 68 + Math.floor(Math.random() * 28);
+      const secondaryColor = Math.random() < 0.4
+        ? FIREWORK_COLORS[Math.floor(Math.random() * FIREWORK_COLORS.length)]
+        : color;
+
+      for (let i = 0; i < count; i++) {
+        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.14;
+        const speed = 1.6 + Math.random() * 4.8;
+        const useColor = i % 3 === 0 ? secondaryColor : color;
+        particles.push(new Particle(x, y, useColor, speed, angle, Math.random() < 0.35));
+      }
+
+      // 內圈閃爍金蕊
+      for (let i = 0; i < 18; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 0.6 + Math.random() * 1.8;
+        particles.push(new Particle(x, y, "#fff5cc", speed, angle, true));
+      }
+
+      // 加入海面與夜空反光效果
+      activeFlashes.push({
+        x,
+        y,
+        color,
+        life: 1,
+        radius: 90 + Math.random() * 60
+      });
+    }
+
+    /**
+     * 繪製夜空與維港遠山背景
+     */
+    function drawSkyAndStars() {
+      // 深邃夜空漸層（覆蓋上一幀保留柔美殘影）
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, horizonY);
+      skyGrad.addColorStop(0, "rgba(2, 5, 18, 0.34)");
+      skyGrad.addColorStop(0.6, "rgba(6, 14, 38, 0.34)");
+      skyGrad.addColorStop(1, "rgba(18, 28, 62, 0.38)");
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, width, horizonY);
+
+      // 閃爍星星
+      for (const s of stars) {
+        const twinkle = 0.65 + 0.35 * Math.sin(time * s.twinkleSpeed + s.phase);
+        ctx.fillStyle = `rgba(255, 250, 235, ${s.alpha * twinkle})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 煙花爆炸時的夜空微光暈染
+      for (const f of activeFlashes) {
+        const glow = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.radius);
+        glow.addColorStop(0, hexToRgba(f.color, 0.14 * f.life));
+        glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.fillStyle = glow;
+        ctx.fillRect(f.x - f.radius, f.y - f.radius, f.radius * 2, f.radius * 2);
+      }
+
+      // 港島太平山遠山剪影
+      ctx.fillStyle = "#060b19";
+      ctx.beginPath();
+      ctx.moveTo(0, horizonY);
+      ctx.quadraticCurveTo(width * 0.18, horizonY - 95, width * 0.38, horizonY - 65);
+      ctx.quadraticCurveTo(width * 0.56, horizonY - 120, width * 0.78, horizonY - 72);
+      ctx.quadraticCurveTo(width * 0.92, horizonY - 40, width, horizonY - 58);
+      ctx.lineTo(width, horizonY);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    /**
+     * 繪製單棟香港地標建築
+     */
+    function drawLandmarkIFC(b) {
+      const topY = horizonY - b.h;
+      const cx = b.x + b.w / 2;
+
+      // 主體漸層
+      const grad = ctx.createLinearGradient(b.x, topY, b.x + b.w, horizonY);
+      grad.addColorStop(0, "#101b36");
+      grad.addColorStop(0.5, "#091124");
+      grad.addColorStop(1, "#060b17");
+      ctx.fillStyle = grad;
+
+      // IFC 特有階梯狀收窄頂部
+      ctx.beginPath();
+      ctx.moveTo(b.x, horizonY);
+      ctx.lineTo(b.x + 2, topY + b.h * 0.16);
+      ctx.lineTo(b.x + b.w * 0.14, topY + b.h * 0.08);
+      ctx.lineTo(b.x + b.w * 0.22, topY);
+      ctx.lineTo(b.x + b.w * 0.78, topY);
+      ctx.lineTo(b.x + b.w * 0.86, topY + b.h * 0.08);
+      ctx.lineTo(b.x + b.w - 2, topY + b.h * 0.16);
+      ctx.lineTo(b.x + b.w, horizonY);
+      ctx.closePath();
+      ctx.fill();
+
+      // 垂直亮銀/冷藍燈帶與橫向樓層光帶
+      ctx.strokeStyle = "rgba(180, 225, 255, 0.35)";
+      ctx.lineWidth = 1.2;
+      for (let i = 1; i <= 3; i++) {
+        const lx = b.x + (b.w / 4) * i;
+        ctx.beginPath();
+        ctx.moveTo(lx, horizonY - 4);
+        ctx.lineTo(lx, topY + (i === 2 ? 2 : b.h * 0.09));
+        ctx.stroke();
+      }
+
+      // 頂冠白色發光橫條
+      ctx.fillStyle = "rgba(220, 240, 255, 0.85)";
+      ctx.fillRect(b.x + b.w * 0.22, topY + 2, b.w * 0.56, 3);
+      ctx.fillRect(b.x + b.w * 0.14, topY + b.h * 0.08, b.w * 0.72, 2);
+
+      // 密集窗燈
+      ctx.fillStyle = "rgba(255, 232, 175, 0.45)";
+      for (let y = topY + 22; y < horizonY - 12; y += 9) {
+        for (let x = b.x + 6; x < b.x + b.w - 6; x += 8) {
+          if ((Math.floor(x * 3 + y) % 5) !== 0) {
+            ctx.fillRect(x, y, 4, 2);
+          }
+        }
+      }
+
+      // 紅燈航空障礙燈
+      const pulse = 0.5 + 0.5 * Math.sin(time * 0.06);
+      ctx.fillStyle = `rgba(255, 65, 90, ${0.4 + pulse * 0.6})`;
+      ctx.beginPath();
+      ctx.arc(cx, topY - 4, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawLandmarkBOC(b) {
+      const topY = horizonY - b.h;
+      const cx = b.x + b.w / 2;
+
+      // 中銀主體（斜頂幾何切面）
+      ctx.fillStyle = "#080f20";
+      ctx.beginPath();
+      ctx.moveTo(b.x, horizonY);
+      ctx.lineTo(b.x, topY + b.h * 0.22);
+      ctx.lineTo(cx, topY + b.h * 0.05);
+      ctx.lineTo(b.x + b.w, topY + b.h * 0.18);
+      ctx.lineTo(b.x + b.w, horizonY);
+      ctx.closePath();
+      ctx.fill();
+
+      // 中銀最經典的「三角交叉斜撐」白色/冰藍色霓虹輪廓燈
+      ctx.strokeStyle = "rgba(225, 245, 255, 0.85)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      // 外框
+      ctx.moveTo(b.x + 1, horizonY);
+      ctx.lineTo(b.x + 1, topY + b.h * 0.22);
+      ctx.lineTo(cx, topY + b.h * 0.05);
+      ctx.lineTo(b.x + b.w - 1, topY + b.h * 0.18);
+      ctx.lineTo(b.x + b.w - 1, horizonY);
+
+      // 內部交叉斜線 (X形與菱形結構)
+      const tiers = 4;
+      const tierH = (horizonY - (topY + b.h * 0.2)) / tiers;
+      for (let i = 0; i < tiers; i++) {
+        const yBottom = horizonY - i * tierH;
+        const yTop = yBottom - tierH;
+        ctx.moveTo(b.x + 1, yBottom);
+        ctx.lineTo(b.x + b.w - 1, yTop);
+        ctx.moveTo(b.x + b.w - 1, yBottom);
+        ctx.lineTo(b.x + 1, yTop);
+        ctx.moveTo(b.x + 1, yTop);
+        ctx.lineTo(b.x + b.w - 1, yTop);
+      }
+      ctx.stroke();
+
+      // 雙頂尖天線
+      ctx.strokeStyle = "rgba(235, 248, 255, 0.9)";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(cx - 3, topY + b.h * 0.05);
+      ctx.lineTo(cx - 3, topY - 26);
+      ctx.moveTo(cx + 3, topY + b.h * 0.06);
+      ctx.lineTo(cx + 3, topY - 18);
+      ctx.stroke();
+    }
+
+    function drawLandmarkCentralPlaza(b) {
+      const topY = horizonY - b.h;
+      const cx = b.x + b.w / 2;
+
+      // 主體
+      ctx.fillStyle = "#0b1224";
+      ctx.fillRect(b.x, topY + 26, b.w, b.h - 26);
+
+      // 三角錐頂冠
+      ctx.beginPath();
+      ctx.moveTo(b.x + 3, topY + 26);
+      ctx.lineTo(cx, topY);
+      ctx.lineTo(b.x + b.w - 3, topY + 26);
+      ctx.closePath();
+      ctx.fill();
+
+      // 金黃色/粉紫色水平裝飾燈環
+      ctx.fillStyle = "rgba(255, 210, 120, 0.85)";
+      ctx.fillRect(b.x, topY + 26, b.w, 3);
+      ctx.fillRect(b.x + 4, topY + 18, b.w - 8, 2);
+
+      // 高聳變色燈塔尖頂
+      const spireColor = Math.sin(time * 0.04) > 0 ? "#4cc9f0" : "#ff8fab";
+      ctx.strokeStyle = spireColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, topY);
+      ctx.lineTo(cx, topY - 38);
+      ctx.stroke();
+
+      // 窗燈條紋
+      ctx.fillStyle = "rgba(180, 225, 255, 0.32)";
+      for (let y = topY + 38; y < horizonY - 10; y += 11) {
+        ctx.fillRect(b.x + 5, y, b.w - 10, 2);
+      }
+    }
+
+    function drawLandmarkHKCEC(b) {
+      const baseY = horizonY;
+      const topY = horizonY - b.h;
+
+      // 會展飛鳥式弧形屋頂
+      ctx.fillStyle = "#111b33";
+      ctx.beginPath();
+      ctx.moveTo(b.x, baseY);
+      ctx.quadraticCurveTo(b.x + b.w * 0.25, topY - 12, b.x + b.w * 0.52, topY + 6);
+      ctx.quadraticCurveTo(b.x + b.w * 0.78, topY - 8, b.x + b.w, baseY - 10);
+      ctx.lineTo(b.x + b.w, baseY);
+      ctx.closePath();
+      ctx.fill();
+
+      // 屋頂邊緣銀藍發光輪廓線
+      ctx.strokeStyle = "rgba(165, 225, 255, 0.75)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(b.x, baseY - 10);
+      ctx.quadraticCurveTo(b.x + b.w * 0.25, topY - 12, b.x + b.w * 0.52, topY + 6);
+      ctx.quadraticCurveTo(b.x + b.w * 0.78, topY - 8, b.x + b.w, baseY - 10);
+      ctx.stroke();
+
+      // 玻璃帷幕暖白燈光
+      ctx.fillStyle = "rgba(255, 228, 170, 0.45)";
+      for (let x = b.x + 12; x < b.x + b.w - 12; x += 10) {
+        ctx.fillRect(x, baseY - 14, 5, 9);
+      }
+    }
+
+    /**
+     * 繪製整個港島天際線
+     */
+    function drawSkyline() {
+      // 先繪製一般建築物
+      for (const b of buildings) {
+        if (b.type !== "generic") continue;
+        const topY = horizonY - b.h;
+        ctx.fillStyle = b.fill;
+        ctx.fillRect(b.x, topY, b.w, b.h);
+
+        // 窗戶
+        ctx.fillStyle = b.winColor;
+        for (const w of b.windows) {
+          ctx.globalAlpha = w.alpha;
+          ctx.fillRect(b.x + w.rx, topY + w.ry, w.rw, w.rh);
+        }
+        ctx.globalAlpha = 1;
+
+        // 頂樓燈帶
+        if (b.hasRoofLight) {
+          ctx.fillStyle = b.roofLightColor;
+          ctx.globalAlpha = 0.65;
+          ctx.fillRect(b.x + 2, topY + 2, b.w - 4, 2);
+          ctx.globalAlpha = 1;
+        }
+
+        // 閃爍紅燈
+        if (b.hasBeacon) {
+          const pulse = 0.4 + 0.6 * Math.sin(time * 0.05 + b.beaconPhase);
+          ctx.fillStyle = `rgba(255, 70, 90, ${pulse})`;
+          ctx.beginPath();
+          ctx.arc(b.x + b.w / 2, topY - 2, 1.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 再繪製地標建築（位於視覺焦點）
+      for (const b of buildings) {
+        if (b.type === "ifc") drawLandmarkIFC(b);
+        else if (b.type === "boc") drawLandmarkBOC(b);
+        else if (b.type === "centralPlaza") drawLandmarkCentralPlaza(b);
+        else if (b.type === "hkcec") drawLandmarkHKCEC(b);
+      }
+
+      // 海岸線長堤微光
+      const shoreGrad = ctx.createLinearGradient(0, horizonY - 3, 0, horizonY + 3);
+      shoreGrad.addColorStop(0, "rgba(255, 225, 160, 0.45)");
+      shoreGrad.addColorStop(1, "rgba(80, 140, 220, 0.15)");
+      ctx.fillStyle = shoreGrad;
+      ctx.fillRect(0, horizonY - 2, width, 4);
+    }
+
+    /**
+     * 繪製維多利亞港海面、建築波光倒影、動態煙花倒影及天星小輪
+     */
+    function drawHarbourWater() {
+      const waterH = height - horizonY;
+
+      // 海面深藍靛青漸層
+      const waterGrad = ctx.createLinearGradient(0, horizonY, 0, height);
+      waterGrad.addColorStop(0, "#0a1633");
+      waterGrad.addColorStop(0.35, "#060e24");
+      waterGrad.addColorStop(1, "#020511");
+      ctx.fillStyle = waterGrad;
+      ctx.fillRect(0, horizonY, width, waterH);
+
+      // 1. 動態煙花倒影（隨空中煙花色彩與強度映照在海面）
+      for (const f of activeFlashes) {
+        const reflY = horizonY + Math.min(waterH * 0.8, (horizonY - f.y) * 0.25 + 14);
+        const rx = f.radius * 0.9;
+        const ry = 22 + Math.random() * 6;
+        ctx.save();
+        ctx.translate(f.x, reflY);
+        ctx.scale(1, ry / rx);
+        const rGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, rx);
+        rGrad.addColorStop(0, hexToRgba(f.color, 0.32 * f.life));
+        rGrad.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = rGrad;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 2. 城市燈火水平波紋倒影
+      for (const r of ripples) {
+        const y = horizonY + 8 + r.depth * (waterH - 16);
+        const sway = Math.sin(time * 0.025 + r.phase) * 14;
+        const alpha = (0.14 + 0.1 * Math.sin(time * 0.04 + r.phase)) * (1 - r.depth * 0.45);
+        ctx.fillStyle = `rgba(${r.color}, ${alpha})`;
+        ctx.fillRect(r.x + sway - r.w / 2, y, r.w, 1.8 + r.depth * 1.4);
+      }
+
+      // 3. 緩緩駛過的天星小輪燈光
+      for (const ferry of ferries) {
+        ferry.x += ferry.speed * ferry.dir;
+        if (ferry.dir === 1 && ferry.x > width + 50) ferry.x = -50;
+        if (ferry.dir === -1 && ferry.x < -50) ferry.x = width + 50;
+
+        // 船身微暗剪影
+        ctx.fillStyle = "#040814";
+        ctx.fillRect(ferry.x - ferry.length / 2, ferry.y - 3, ferry.length, 4);
+
+        // 客艙暖光
+        ctx.fillStyle = ferry.color;
+        ctx.fillRect(ferry.x - ferry.length * 0.38, ferry.y - 6, ferry.length * 0.76, 2.5);
+
+        // 船首/頂燈
+        ctx.fillStyle = ferry.deckColor;
+        ctx.beginPath();
+        ctx.arc(ferry.x + (ferry.length * 0.35 * ferry.dir), ferry.y - 8, 1.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 渡輪在水面的拉長倒影
+        const fReflGrad = ctx.createLinearGradient(ferry.x - ferry.length, ferry.y, ferry.x + ferry.length, ferry.y);
+        fReflGrad.addColorStop(0, "rgba(255, 225, 140, 0)");
+        fReflGrad.addColorStop(0.5, hexToRgba(ferry.color, 0.32));
+        fReflGrad.addColorStop(1, "rgba(255, 225, 140, 0)");
+        ctx.fillStyle = fReflGrad;
+        ctx.fillRect(ferry.x - ferry.length * 0.9, ferry.y + 3, ferry.length * 1.8, 3);
+      }
+    }
+
+    /**
+     * 工具：Hex 色碼轉 RGBA
+     */
+    function hexToRgba(hex, alpha) {
+      const clean = hex.replace("#", "");
+      const num = parseInt(clean, 16);
+      const r = (num >> 16) & 255;
+      const g = (num >> 8) & 255;
+      const b = num & 255;
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    /**
+     * 主動畫迴圈
+     */
+    function loop() {
+      time++;
+
+      // 1. 繪製夜空、星星與太平山
+      drawSkyAndStars();
+
+      // 2. 自動隨機發放煙花（維持優雅節奏）
+      if (Math.random() < 0.042 && fireworks.length < 7) {
+        fireworks.push(new Firework());
+      }
+
+      // 3. 更新並繪製上升中的煙花火箭
+      fireworks = fireworks.filter(f => {
+        const alive = f.update();
+        if (alive) f.draw();
+        return alive;
+      });
+
+      // 4. 更新並繪製煙花爆裂火花
+      particles = particles.filter(p => {
+        const alive = p.update();
+        if (alive) p.draw();
+        return alive;
+      });
+
+      // 5. 繪製香港島天際線與維港海面（蓋在火箭起飛處前方）
+      drawSkyline();
+      drawHarbourWater();
+
+      // 6. 更新閃光衰減
+      activeFlashes = activeFlashes.filter(f => {
+        f.life -= 0.028;
+        return f.life > 0;
+      });
+
+      requestAnimationFrame(loop);
+    }
+
+    /**
+     * 點擊／觸控互動：在指定位置發放煙花並開啟音效
+     */
+    c.addEventListener("pointerdown", function (e) {
+      startAudio();
+      const rect = c.getBoundingClientRect();
+      const clickX = e.clientX - rect.left;
+      const clickY = e.clientY - rect.top;
+
+      // 若點擊海面區域，則在該 X 軸上方天空隨機高度爆開
+      const targetY = clickY < horizonY * 0.85 ? clickY : height * 0.16 + Math.random() * (horizonY * 0.3);
+      fireworks.push(new Firework(clickX, targetY));
+    });
+
+    // 啟動動畫
+    loop();
+  </script>
+</body>
+</html>
